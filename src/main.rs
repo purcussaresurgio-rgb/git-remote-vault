@@ -6,7 +6,11 @@ mod hardware;
 mod transport;
 
 use std::env;
+use std::fs;
 use std::io::{self, BufRead, Write};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use airlock::scanner::SecretScanner;
 use airlock::typestate::Packfile;
@@ -15,9 +19,72 @@ use hardware::signer::VaultIdentity;
 use transport::BlindGitTransport;
 use zeroize::Zeroize;
 
+fn run_doctor() -> Result<(), VaultError> {
+    println!("=== git-remote-vault system diagnostics ===");
+
+    let home = env::var("HOME")
+        .map_err(|_| VaultError::Protocol("HOME environment variable not set".into()))?;
+    let key_path = PathBuf::from(&home)
+        .join(".config")
+        .join("git-remote-vault")
+        .join("identity.key");
+
+    match VaultIdentity::load() {
+        Ok(id) => {
+            println!("[OK] Identity loaded: {}", id.did());
+            #[cfg(unix)]
+            if let Ok(meta) = fs::metadata(&key_path) {
+                let mode = meta.permissions().mode() & 0o777;
+                if mode == 0o600 {
+                    println!("[OK] Keystore permissions: 0600 ({})", key_path.display());
+                } else {
+                    println!(
+                        "[WARN] Keystore permissions are {:04o}; run: chmod 600 {}",
+                        mode,
+                        key_path.display()
+                    );
+                }
+            }
+        }
+        Err(_) => {
+            println!("[MISSING] No identity found. Run: git-remote-vault init");
+        }
+    }
+
+    let path_var = env::var("PATH").unwrap_or_default();
+    let local_bin = format!("{home}/.local/bin");
+    if path_var.split(':').any(|p| p == local_bin) {
+        println!("[OK] {local_bin} is in PATH");
+    } else {
+        println!("[WARN] {local_bin} is not in PATH (git may not find git-remote-vault)");
+    }
+
+    match Command::new("git").arg("--version").output() {
+        Ok(out) if out.status.success() => {
+            println!("[OK] {}", String::from_utf8_lossy(&out.stdout).trim());
+        }
+        _ => println!("[ERROR] git executable not found in PATH"),
+    }
+
+    Ok(())
+}
+
+fn print_help() {
+    println!("git-remote-vault — Zero-knowledge, typestate-enforced Git remote helper");
+    println!("\nUSAGE:");
+    println!("  git-remote-vault init              Generate a new Ed25519 DID & XChaCha20 master key");
+    println!("  git-remote-vault backup            Export BLAKE3-checksummed offline recovery code");
+    println!("  git-remote-vault restore <CODE>    Restore identity from an offline recovery code");
+    println!("  git-remote-vault doctor            Verify keystore, permissions, and PATH setup");
+    println!("\nGIT REMOTE USAGE:");
+    println!("  git remote add vault vault::git@github.com:<user>/<repo>.git");
+    println!("  git push -u vault main");
+    println!("  git clone vault::git@github.com:<user>/<repo>.git");
+}
+
 fn run_remote_helper(remote_url: &str) -> Result<(), VaultError> {
     let identity = VaultIdentity::load()?;
-    let transport = BlindGitTransport::new(remote_url)?;
+    let transport = BlindGitTransport::new(remote_url, &identity.master_key)?;
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let scanner = SecretScanner::new();
@@ -147,6 +214,13 @@ fn run() -> Result<(), VaultError> {
             println!("Successfully restored Sovereign Vault Identity:");
             println!("  DID: {}", identity.did());
             println!("  Keystore: ~/.config/git-remote-vault/identity.key (permissions: 0600)");
+            return Ok(());
+        }
+        Some("doctor") => {
+            return run_doctor();
+        }
+        Some("--help" | "-h" | "help") => {
+            print_help();
             return Ok(());
         }
         _ => {}
