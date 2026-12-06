@@ -55,7 +55,22 @@ git clone vault::git@github.com:org/team-vault.git
 git-remote-vault revoke vault::git@github.com:org/team-vault.git vault:x25519:<PUBKEY>
 ```
 
-### 4. Disaster Recovery on a New Machine
+### 4. Custom Airlock Policy Rules (`.vaultpolicy`)
+Generate a starter policy file in any repository to add custom secret prefixes (`block:`) or allowlist known-safe test fixtures (`allow:`):
+```bash
+git-remote-vault policy-init
+```
+Example `.vaultpolicy`:
+```text
+# Reject internal company secret prefixes before encryption:
+block: corp_live_
+block: postgres://
+
+# Allowlist known-safe dummy documentation fixtures:
+allow: AKIAIOSFODNN7EXAMPLE
+```
+
+### 5. Disaster Recovery on a New Machine
 ```bash
 git-remote-vault restore <RECOVERY_CODE>
 git clone vault::git@github.com:username/encrypted-repo.git
@@ -67,7 +82,7 @@ git clone vault::git@github.com:username/encrypted-repo.git
 
 ### 1. Compile-Time Typestate Pipeline
 The outbound pipeline is enforced at compile time using Rust's type system (`Raw -> Scanned -> Signed -> Encrypted`):
-* **Airlock Inspection (`Raw` → `Scanned`):** Every staged payload is scanned against sensitive token and PII patterns before cryptographic sealing is permitted.
+* **Airlock Inspection (`Raw` → `Scanned`):** Every staged payload is scanned against built-in and `.vaultpolicy` patterns before cryptographic sealing is permitted.
 * **Authenticity (`Scanned` → `Signed`):** Verified payloads are signed with an Ed25519 signing key, binding author identity to the packfile digest.
 * **Confidentiality (`Signed` → `Encrypted`):** Signed payloads are encrypted with **XChaCha20-Poly1305 AEAD**, embedding the signature as Associated Authenticated Data (AAD) so ciphertext and metadata cannot be tampered with independently.
 * **Multi-Collaborator Envelope Encryption:** Shared vaults wrap a per-repository 32-byte DEK via ephemeral X25519 Diffie-Hellman key exchange for each authorized recipient in `.vault-recipients`, while preserving seamless fallback for single-user vaults.
@@ -81,4 +96,4 @@ The outbound pipeline is enforced at compile time using Rust's type system (`Raw
 ```bash
 cargo test
 ```
-Runs 10 automated unit and end-to-end integration tests covering secret-leak rejection, typestate roundtrips, zero-knowledge remote storage, multi-collaborator sharing/revocation with DEK rotation, disaster recovery (`backup`/`restore`), and hostile remote tamper detection.
+Runs 10 automated unit and end-to-end integration tests covering secret-leak rejection, typestate roundtrips, zero-knowledge remote storage, multi-collaborator sharing/revocation with DEK rotation, custom `.vaultpolicy` rules, disaster recovery (`backup`/`restore`), and hostile remote tamper detection.
