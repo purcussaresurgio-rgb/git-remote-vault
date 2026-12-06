@@ -304,3 +304,157 @@ fn e2e_rejects_tampered_remote_ciphertext() -> TestResult {
 
     Ok(())
 }
+
+#[test]
+fn e2e_multi_collaborator_share_pull_push_and_revoke() -> TestResult {
+    let sandbox = TempDir::new("e2e_collab")?;
+    let home_alice = sandbox.path().join("home_alice");
+    let home_bob = sandbox.path().join("home_bob");
+    let home_eve = sandbox.path().join("home_eve");
+    let remote_bare = sandbox.path().join("team_remote.git");
+    let alice_repo = sandbox.path().join("alice_repo");
+    let bob_repo = sandbox.path().join("bob_repo");
+    let eve_repo = sandbox.path().join("eve_repo");
+
+    for dir in [&home_alice, &home_bob, &home_eve, &remote_bare, &alice_repo] {
+        fs::create_dir_all(dir)?;
+    }
+
+    init_vault_identity(&home_alice)?;
+    init_vault_identity(&home_bob)?;
+    init_vault_identity(&home_eve)?;
+
+    // Fetch Bob's shareable X25519 collaborator public key
+    let bob_pub_out = Command::new(bin_path())
+        .env("HOME", &home_bob)
+        .env("PATH", path_with_bin())
+        .arg("pubkey")
+        .output()?;
+    assert!(bob_pub_out.status.success(), "bob pubkey command failed");
+    let bob_pubkey = String::from_utf8_lossy(&bob_pub_out.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("Collaborator Key: "))
+        .map(str::trim)
+        .ok_or("failed to parse Bob's collaborator public key")?
+        .to_string();
+
+    assert!(run_git(&remote_bare, &home_alice, &["init", "--bare", "-b", "main"])?.status.success());
+    assert!(run_git(&alice_repo, &home_alice, &["init", "-b", "main"])?.status.success());
+
+    let vault_url = format!("vault::{}", remote_bare.display());
+    assert!(
+        run_git(&alice_repo, &home_alice, &["remote", "add", "vault", &vault_url])?
+            .status
+            .success()
+    );
+
+    // Alice authorizes Bob on the shared vault before pushing
+    let share_out = Command::new(bin_path())
+        .env("HOME", &home_alice)
+        .env("PATH", path_with_bin())
+        .args(["share", &vault_url, &bob_pubkey])
+        .output()?;
+    assert!(
+        share_out.status.success(),
+        "alice share failed: {}",
+        String::from_utf8_lossy(&share_out.stderr)
+    );
+
+    fs::write(alice_repo.join("shared.rs"), "pub fn alice() -> &'static str { \"hello bob\" }\n")?;
+    assert!(run_git(&alice_repo, &home_alice, &["add", "shared.rs"])?.status.success());
+    assert!(
+        run_git(&alice_repo, &home_alice, &["commit", "-m", "Alice initial team commit"])?
+            .status
+            .success()
+    );
+    assert!(
+        run_git(&alice_repo, &home_alice, &["push", "-u", "vault", "main"])?
+            .status
+            .success()
+    );
+
+    // Unauthorized user Eve must be blocked from cloning
+    let eve_clone = run_git(
+        sandbox.path(),
+        &home_eve,
+        &["clone", &vault_url, eve_repo.to_str().unwrap_or("eve_repo")],
+    )?;
+    assert!(!eve_clone.status.success(), "unauthorized user Eve must not decrypt shared vault");
+
+    // Authorized collaborator Bob clones, verifies Alice's signature, and pushes his own commit
+    let bob_clone = run_git(
+        sandbox.path(),
+        &home_bob,
+        &["clone", &vault_url, bob_repo.to_str().unwrap_or("bob_repo")],
+    )?;
+    assert!(
+        bob_clone.status.success(),
+        "Bob clone failed: {}",
+        String::from_utf8_lossy(&bob_clone.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(bob_repo.join("shared.rs"))?,
+        "pub fn alice() -> &'static str { \"hello bob\" }\n"
+    );
+
+    fs::write(
+        bob_repo.join("shared.rs"),
+        "pub fn alice() -> &'static str { \"hello bob\" }\npub fn bob() -> u32 { 2026 }\n",
+    )?;
+    assert!(run_git(&bob_repo, &home_bob, &["add", "shared.rs"])?.status.success());
+    assert!(
+        run_git(&bob_repo, &home_bob, &["commit", "-m", "Bob team contribution"])?
+            .status
+            .success()
+    );
+    assert!(
+        run_git(&bob_repo, &home_bob, &["push", "origin", "main"])?
+            .status
+            .success()
+    );
+
+    // Alice pulls Bob's encrypted commit and verifies the merged content
+    let alice_pull = run_git(&alice_repo, &home_alice, &["pull", "vault", "main"])?;
+    assert!(
+        alice_pull.status.success(),
+        "Alice pull of Bob's commit failed: {}",
+        String::from_utf8_lossy(&alice_pull.stderr)
+    );
+    assert!(
+        fs::read_to_string(alice_repo.join("shared.rs"))?.contains("pub fn bob() -> u32 { 2026 }")
+    );
+
+    // Alice revokes Bob (rotates the repository DEK) and pushes post-revocation data
+    let revoke_out = Command::new(bin_path())
+        .env("HOME", &home_alice)
+        .env("PATH", path_with_bin())
+        .args(["revoke", &vault_url, &bob_pubkey])
+        .output()?;
+    assert!(
+        revoke_out.status.success(),
+        "Alice revoke failed: {}",
+        String::from_utf8_lossy(&revoke_out.stderr)
+    );
+
+    fs::write(alice_repo.join("secret_v2.rs"), "pub const ROTATED: bool = true;\n")?;
+    assert!(run_git(&alice_repo, &home_alice, &["add", "secret_v2.rs"])?.status.success());
+    assert!(
+        run_git(&alice_repo, &home_alice, &["commit", "-m", "Post-revocation commit"])?
+            .status
+            .success()
+    );
+    assert!(
+        run_git(&alice_repo, &home_alice, &["push", "vault", "main"])?
+            .status
+            .success()
+    );
+
+    // Bob's subsequent pull must fail because his key is no longer in .vault-recipients
+    let bob_pull_after_revoke = run_git(&bob_repo, &home_bob, &["pull", "origin", "main"])?;
+    assert!(
+        !bob_pull_after_revoke.status.success(),
+        "Bob must be blocked after revocation and DEK rotation"
+    );
+
+    Ok(())
+}

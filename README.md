@@ -2,7 +2,7 @@
 
 **Zero-trust cryptographic remote helper and secret-scanning airlock for Git.**
 
-`git-remote-vault` intercepts standard `git push`, `git pull`, and `git clone` operations, scans outbound payloads for accidental secrets or PII, signs commits with Ed25519, and encrypts packfiles using ChaCha20-Poly1305 AEAD before they ever touch a remote server. Any standard Git host (GitHub, GitLab, Gitea, or a bare SSH server) becomes a zero-knowledge storage vault—the hosting provider only ever sees authenticated ciphertext.
+`git-remote-vault` intercepts standard `git push`, `git pull`, and `git clone` operations, scans outbound payloads for accidental secrets or PII, signs commits with Ed25519, and encrypts packfiles using XChaCha20-Poly1305 AEAD before they ever touch a remote server. Any standard Git host (GitHub, GitLab, Gitea, or a bare SSH server) becomes a zero-knowledge storage vault—the hosting provider only ever sees authenticated ciphertext.
 
 ---
 
@@ -39,7 +39,23 @@ git remote add vault vault::git@github.com:username/encrypted-repo.git
 git push -u vault main
 ```
 
-### 3. Clone or Restore on Another Machine
+### 3. Multi-Collaborator Team Sharing (`v0.2.0`)
+Collaborators share repositories via X25519 envelope encryption without sharing master recovery keys:
+```bash
+# Teammate prints their shareable X25519 public key:
+git-remote-vault pubkey
+
+# Repository owner authorizes the teammate's public key:
+git-remote-vault share vault::git@github.com:org/team-vault.git vault:x25519:<PUBKEY>
+
+# Teammate clones and collaborates normally:
+git clone vault::git@github.com:org/team-vault.git
+
+# Revoke a collaborator and automatically rotate the repository Data Encryption Key (DEK):
+git-remote-vault revoke vault::git@github.com:org/team-vault.git vault:x25519:<PUBKEY>
+```
+
+### 4. Disaster Recovery on a New Machine
 ```bash
 git-remote-vault restore <RECOVERY_CODE>
 git clone vault::git@github.com:username/encrypted-repo.git
@@ -53,7 +69,8 @@ git clone vault::git@github.com:username/encrypted-repo.git
 The outbound pipeline is enforced at compile time using Rust's type system (`Raw -> Scanned -> Signed -> Encrypted`):
 * **Airlock Inspection (`Raw` → `Scanned`):** Every staged payload is scanned against sensitive token and PII patterns before cryptographic sealing is permitted.
 * **Authenticity (`Scanned` → `Signed`):** Verified payloads are signed with an Ed25519 signing key, binding author identity to the packfile digest.
-* **Confidentiality (`Signed` → `Encrypted`):** Signed payloads are encrypted with **ChaCha20-Poly1305 AEAD**, embedding the signature as Associated Authenticated Data (AAD) so ciphertext and metadata cannot be tampered with independently.
+* **Confidentiality (`Signed` → `Encrypted`):** Signed payloads are encrypted with **XChaCha20-Poly1305 AEAD**, embedding the signature as Associated Authenticated Data (AAD) so ciphertext and metadata cannot be tampered with independently.
+* **Multi-Collaborator Envelope Encryption:** Shared vaults wrap a per-repository 32-byte DEK via ephemeral X25519 Diffie-Hellman key exchange for each authorized recipient in `.vault-recipients`, while preserving seamless fallback for single-user vaults.
 
 ### 2. Memory Safety & Zero-Panic Guarantees
 * **`#![forbid(unsafe_code)]`:** Eliminates memory corruption vulnerabilities across the entire crate.
@@ -64,9 +81,4 @@ The outbound pipeline is enforced at compile time using Rust's type system (`Raw
 ```bash
 cargo test
 ```
-Runs 9 automated unit and end-to-end integration tests verifying secret-leak rejection, typestate roundtrips, zero-knowledge remote storage, disaster recovery (`backup`/`restore`), and hostile remote tamper detection.
-
----
-
-## Roadmap (`v0.2.0`)
-See [ROADMAP.md](ROADMAP.md) for upcoming multi-collaborator envelope encryption (`X25519` per-teammate key wrapping) and SSH/hardware agent integration.
+Runs 10 automated unit and end-to-end integration tests covering secret-leak rejection, typestate roundtrips, zero-knowledge remote storage, multi-collaborator sharing/revocation with DEK rotation, disaster recovery (`backup`/`restore`), and hostile remote tamper detection.

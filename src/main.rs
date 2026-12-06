@@ -73,6 +73,9 @@ fn print_help() {
     println!("git-remote-vault — Zero-knowledge, typestate-enforced Git remote helper");
     println!("\nUSAGE:");
     println!("  git-remote-vault init              Generate a new Ed25519 DID & XChaCha20 master key");
+    println!("  git-remote-vault pubkey            Display your shareable X25519 collaborator public key");
+    println!("  git-remote-vault share <URL> <KEY> Authorize a collaborator X25519 key on a vault");
+    println!("  git-remote-vault revoke <URL> <KEY> Revoke a collaborator and rotate the repository DEK");
     println!("  git-remote-vault backup            Export BLAKE3-checksummed offline recovery code");
     println!("  git-remote-vault restore <CODE>    Restore identity from an offline recovery code");
     println!("  git-remote-vault doctor            Verify keystore, permissions, and PATH setup");
@@ -84,7 +87,7 @@ fn print_help() {
 
 fn run_remote_helper(remote_url: &str) -> Result<(), VaultError> {
     let identity = VaultIdentity::load()?;
-    let transport = BlindGitTransport::new(remote_url, &identity.master_key)?;
+    let transport = BlindGitTransport::new(remote_url, &identity)?;
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let scanner = SecretScanner::new();
@@ -146,7 +149,7 @@ fn run_remote_helper(remote_url: &str) -> Result<(), VaultError> {
                 let scanned = scan_res?;
                 let sig_clone = sig_bytes.clone();
                 let signed = scanned.sign(|_| Ok(sig_clone))?;
-                let encrypted = signed.seal(&identity.master_key)?;
+                let encrypted = signed.seal(transport.repo_key())?;
                 let ciphertext = encrypted.into_ciphertext();
 
                 transport.push_vault_bundle(dst_ref, &ciphertext, &sig_bytes, &commit_oid)?;
@@ -169,7 +172,7 @@ fn run_remote_helper(remote_url: &str) -> Result<(), VaultError> {
                 let (ciphertext, sig_bytes) = transport.read_vault_bundle(target_ref)?;
 
                 let sealed = Packfile::from_ciphertext(ciphertext);
-                let raw_pack = sealed.unseal(&identity.master_key, &sig_bytes)?;
+                let raw_pack = sealed.unseal(transport.repo_key(), &sig_bytes)?;
 
                 identity.verify_packfile(&raw_pack, &sig_bytes)?;
                 git_pack::unpack_packfile(&raw_pack)?;
@@ -214,6 +217,40 @@ fn run() -> Result<(), VaultError> {
             println!("Successfully restored Sovereign Vault Identity:");
             println!("  DID: {}", identity.did());
             println!("  Keystore: ~/.config/git-remote-vault/identity.key (permissions: 0600)");
+            return Ok(());
+        }
+        Some("pubkey") => {
+            let identity = VaultIdentity::load()?;
+            println!("DID: {}", identity.did());
+            println!("Collaborator Key: {}", identity.recipient_pubkey());
+            return Ok(());
+        }
+        Some("share") => {
+            let raw_url = args.get(2).map(String::as_str).ok_or_else(|| {
+                VaultError::Protocol("Usage: git-remote-vault share <vault::URL> <vault:x25519:PUBKEY>".into())
+            })?;
+            let collab_key = args.get(3).map(String::as_str).ok_or_else(|| {
+                VaultError::Protocol("Usage: git-remote-vault share <vault::URL> <vault:x25519:PUBKEY>".into())
+            })?;
+            let clean_url = raw_url.strip_prefix("vault::").unwrap_or(raw_url);
+            let identity = VaultIdentity::load()?;
+            let mut transport = BlindGitTransport::new(clean_url, &identity)?;
+            let total = transport.share_with_recipient(&identity, collab_key)?;
+            println!("Authorized collaborator on {clean_url} ({total} active recipient(s)).");
+            return Ok(());
+        }
+        Some("revoke") => {
+            let raw_url = args.get(2).map(String::as_str).ok_or_else(|| {
+                VaultError::Protocol("Usage: git-remote-vault revoke <vault::URL> <vault:x25519:PUBKEY>".into())
+            })?;
+            let target_key = args.get(3).map(String::as_str).ok_or_else(|| {
+                VaultError::Protocol("Usage: git-remote-vault revoke <vault::URL> <vault:x25519:PUBKEY>".into())
+            })?;
+            let clean_url = raw_url.strip_prefix("vault::").unwrap_or(raw_url);
+            let identity = VaultIdentity::load()?;
+            let mut transport = BlindGitTransport::new(clean_url, &identity)?;
+            let total = transport.revoke_recipient(&identity, target_key)?;
+            println!("Revoked collaborator and rotated DEK on {clean_url} ({total} active recipient(s)).");
             return Ok(());
         }
         Some("doctor") => {

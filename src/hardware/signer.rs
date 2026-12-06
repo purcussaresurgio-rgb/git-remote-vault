@@ -3,9 +3,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand_core::{OsRng, RngCore};
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::airlock::typestate::VaultKey;
+use crate::crypto::envelope::format_recipient_pubkey;
 use crate::error::VaultError;
+
+const X25519_DERIVE_CONTEXT: &str = "git-remote-vault v2 x25519 static secret";
 
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct VaultIdentity {
@@ -43,7 +47,6 @@ impl VaultIdentity {
         Ok(())
     }
 
-    /// Generates a new Ed25519 DID + Master Vault Key and locks permissions to 0600.
     pub fn initialize_new() -> Result<Self, VaultError> {
         let mut signing_seed = [0u8; 32];
         let mut master_bytes = [0u8; 32];
@@ -58,7 +61,6 @@ impl VaultIdentity {
         })
     }
 
-    /// Loads an existing identity from disk, failing closed if not initialized.
     pub fn load() -> Result<Self, VaultError> {
         let path = Self::key_file_path()?;
         let mut raw = fs::read_to_string(&path).map_err(|_| {
@@ -91,7 +93,6 @@ impl VaultIdentity {
         })
     }
 
-    /// Exports a BLAKE3-checksummed recovery code formatted into 8-char groups.
     #[must_use]
     pub fn export_recovery_code(&self) -> String {
         let mut combined = [0u8; 68];
@@ -112,7 +113,6 @@ impl VaultIdentity {
             .join("-")
     }
 
-    /// Restores an identity from a checksummed recovery code and writes the 0600 keystore.
     pub fn restore_from_code(recovery_code: &str) -> Result<Self, VaultError> {
         let mut cleaned: String = recovery_code
             .chars()
@@ -159,14 +159,57 @@ impl VaultIdentity {
         format!("did:key:ed25519:{pub_hex}")
     }
 
+    #[must_use]
+    pub fn x25519_secret(&self) -> X25519StaticSecret {
+        let mut derived = blake3::derive_key(X25519_DERIVE_CONTEXT, &self.signing_seed);
+        let secret = X25519StaticSecret::from(derived);
+        derived.zeroize();
+        secret
+    }
+
+    #[must_use]
+    pub fn x25519_pubkey_bytes(&self) -> [u8; 32] {
+        let secret = self.x25519_secret();
+        X25519PublicKey::from(&secret).to_bytes()
+    }
+
+    #[must_use]
+    pub fn recipient_pubkey(&self) -> String {
+        format_recipient_pubkey(&self.x25519_pubkey_bytes())
+    }
+
     pub fn sign_packfile(&self, pack_bytes: &[u8]) -> Result<Vec<u8>, VaultError> {
         let digest = blake3::hash(pack_bytes);
         let signing_key = SigningKey::from_bytes(&self.signing_seed);
+        let verifying_key = signing_key.verifying_key();
         let signature: Signature = signing_key.sign(digest.as_bytes());
-        Ok(signature.to_bytes().to_vec())
+
+        let mut bundle = Vec::with_capacity(96);
+        bundle.extend_from_slice(verifying_key.as_bytes());
+        bundle.extend_from_slice(&signature.to_bytes());
+        Ok(bundle)
     }
 
     pub fn verify_packfile(&self, pack_bytes: &[u8], sig_bytes: &[u8]) -> Result<(), VaultError> {
+        let digest = blake3::hash(pack_bytes);
+
+        if sig_bytes.len() == 96 {
+            let pub_arr: [u8; 32] = sig_bytes[..32]
+                .try_into()
+                .map_err(|_| VaultError::Crypto("Invalid signer public key length".into()))?;
+            let sig_arr: [u8; 64] = sig_bytes[32..96]
+                .try_into()
+                .map_err(|_| VaultError::Crypto("Invalid signature length".into()))?;
+
+            let verifying_key = VerifyingKey::from_bytes(&pub_arr)
+                .map_err(|_| VaultError::Crypto("Invalid Ed25519 signer public key".into()))?;
+            let signature = Signature::from_bytes(&sig_arr);
+
+            return verifying_key
+                .verify(digest.as_bytes(), &signature)
+                .map_err(|_| VaultError::Crypto("Ed25519 collaborator signature verification failed!".into()));
+        }
+
         let sig_array: [u8; 64] = sig_bytes
             .try_into()
             .map_err(|_| VaultError::Crypto("Invalid signature length".into()))?;
@@ -174,7 +217,6 @@ impl VaultIdentity {
 
         let signing_key = SigningKey::from_bytes(&self.signing_seed);
         let verifying_key: VerifyingKey = signing_key.verifying_key();
-        let digest = blake3::hash(pack_bytes);
 
         verifying_key
             .verify(digest.as_bytes(), &signature)
