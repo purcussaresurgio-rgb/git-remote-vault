@@ -6,6 +6,47 @@
 
 ---
 
+## Installation
+
+### Option 1: Install via Cargo (Recommended for Rust Users)
+```bash
+cargo install --git https://github.com
+```
+
+### Option 2: Download Prebuilt Binary (Linux & macOS)
+Download the latest binary and `.sha256` checksum for your platform from the [GitHub Releases](https://github.com) page:
+```bash
+chmod +x git-remote-vault-*
+mkdir -p ~/.local/bin
+mv git-remote-vault-* ~/.local/bin/git-remote-vault
+```
+
+---
+
+## Quick Start
+
+### 1. Initialize & Verify Your Vault Identity
+```bash
+git-remote-vault init
+git-remote-vault doctor
+git-remote-vault backup   # Save your BLAKE3-checksummed recovery code offline
+```
+
+### 2. Configure a Zero-Knowledge Vault Remote
+Point any Git remote URL at the `vault::` protocol handler:
+```bash
+git remote add vault vault::git@github.com:username/encrypted-repo.git
+git push -u vault main
+```
+
+### 3. Clone or Restore on Another Machine
+```bash
+git-remote-vault restore <RECOVERY_CODE>
+git clone vault::git@github.com:username/encrypted-repo.git
+```
+
+---
+
 ## Core Security Architecture
 
 ### 1. Compile-Time Typestate Pipeline
@@ -19,29 +60,13 @@ The outbound pipeline is enforced at compile time using Rust's type system (`Raw
 * **Strict Panic Prohibition:** Built with `--deny=clippy::unwrap_used`, `--deny=clippy::expect_used`, and `--deny=clippy::panic` to ensure clean error handling on malformed or hostile remote payloads.
 * **Automatic Key Zeroization:** Cryptographic key material implements `Zeroize` so secrets are scrubbed from RAM immediately after drop.
 
----
-
-## Quick Start
-
-### Build & Install
-```bash
-cargo build --release
-cp target/release/git-remote-vault ~/.local/bin/
-```
-
-### Configure a Vault Remote
-Point any Git remote URL at the `vault::` protocol handler:
-```bash
-git remote add vault vault::git@github.com:username/encrypted-repo.git
-git push vault main
-```
-
-### Run the Cryptographic & Airlock Audit Suite
+### 3. Verification Suite
 ```bash
 cargo test
 ```
+Runs 9 automated unit and end-to-end integration tests verifying secret-leak rejection, typestate roundtrips, zero-knowledge remote storage, disaster recovery (`backup`/`restore`), and hostile remote tamper detection.
 
-The test suite verifies:
-* Airlock rejection of leaked secret prefixes and credentials.
-* Full typestate roundtrip encryption, signature verification, and decryption.
-* Rejection of tampered ciphertext, modified signature AAD, and wrong decryption keys.
+---
+
+## Roadmap (`v0.2.0`)
+See [ROADMAP.md](ROADMAP.md) for upcoming multi-collaborator envelope encryption (`X25519` per-teammate key wrapping) and SSH/hardware agent integration.
