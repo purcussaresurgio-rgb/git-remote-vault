@@ -1,84 +1,47 @@
 # git-remote-vault
 
-[![Security & Build CI](https://github.com)](https://github.com)
+**Zero-trust cryptographic remote helper and secret-scanning airlock for Git.**
 
-**Zero-knowledge, client-side encrypted Git remote helper written in Rust.**
-
-`git-remote-vault` turns any standard Git hosting provider (GitHub, GitLab, Gitea, or a bare SSH server) into a blind, zero-trust storage backend. Every object is scanned for leaked secrets, signed with a persistent `did:key:ed25519` identity, and sealed with `XChaCha20-Poly1305` authenticated encryption before leaving your machine.
+`git-remote-vault` intercepts standard `git push`, `git pull`, and `git clone` operations, scans outbound payloads for accidental secrets or PII, signs commits with Ed25519, and encrypts packfiles using ChaCha20-Poly1305 AEAD before they ever touch a remote server. Any standard Git host (GitHub, GitLab, Gitea, or a bare SSH server) becomes a zero-knowledge storage vault—the hosting provider only ever sees authenticated ciphertext.
 
 ---
 
-## Architecture: Compile-Time Typestate Airlock
+## Core Security Architecture
 
-To eliminate the risk of accidentally pushing unencrypted or unverified data during future refactors, the core pipeline is enforced by Rust's type system:
+### 1. Compile-Time Typestate Pipeline
+The outbound pipeline is enforced at compile time using Rust's type system (`Raw -> Scanned -> Signed -> Encrypted`):
+* **Airlock Inspection (`Raw` → `Scanned`):** Every staged payload is scanned against sensitive token and PII patterns before cryptographic sealing is permitted.
+* **Authenticity (`Scanned` → `Signed`):** Verified payloads are signed with an Ed25519 signing key, binding author identity to the packfile digest.
+* **Confidentiality (`Signed` → `Encrypted`):** Signed payloads are encrypted with **ChaCha20-Poly1305 AEAD**, embedding the signature as Associated Authenticated Data (AAD) so ciphertext and metadata cannot be tampered with independently.
 
-```text
-  git push vault main
-         │
-         ▼
-  ┌──────────────┐   Scans uncompressed blobs for AWS keys,
-  │ Packfile<Raw>│──► private SSH/PEM keys, and GitHub tokens
-  └──────┬───────┘
-         ▼
-  ┌──────────────────┐   Signs packfile digest with persistent
-  │ Packfile<Scanned>│──► Ed25519 identity (did:key:ed25519)
-  └──────┬───────────┘
-         ▼
-  ┌─────────────────┐   Encrypts payload + branch metadata with
-  │ Packfile<Signed>│──► XChaCha20-Poly1305 & keyed BLAKE3 IDs
-  └──────┬──────────┘
-         ▼
-  ┌────────────────────┐   Uploads opaque blobs over standard Git
-  │ Packfile<Encrypted>│──► (<32-hex>.vault, .sig, .head)
-  └────────────────────┘
-```
-
-Uncompressed plaintext buffers and key material are scrubbed from memory immediately after use via `zeroize`.
+### 2. Memory Safety & Zero-Panic Guarantees
+* **`#![forbid(unsafe_code)]`:** Eliminates memory corruption vulnerabilities across the entire crate.
+* **Strict Panic Prohibition:** Built with `--deny=clippy::unwrap_used`, `--deny=clippy::expect_used`, and `--deny=clippy::panic` to ensure clean error handling on malformed or hostile remote payloads.
+* **Automatic Key Zeroization:** Cryptographic key material implements `Zeroize` so secrets are scrubbed from RAM immediately after drop.
 
 ---
 
-## 60-Second Quickstart
+## Quick Start
 
-### 1. Install
+### Build & Install
 ```bash
-cargo install --path .
-```
-*(Ensure `~/.cargo/bin` or `~/.local/bin` is in your `PATH`.)*
-
-### 2. Initialize Your Cryptographic Identity
-```bash
-git-remote-vault init
-git-remote-vault doctor
-```
-Run `git-remote-vault backup` immediately afterward to print your BLAKE3-checksummed offline recovery code.
-
-### 3. Push an Encrypted Repository
-Create an empty repository on GitHub/GitLab, prefix its URL with `vault::`, and use standard Git commands:
-```bash
-git remote add vault vault::git@github.com:YOUR_USERNAME/YOUR_REPO.git
-git push -u vault main
+cargo build --release
+cp target/release/git-remote-vault ~/.local/bin/
 ```
 
-### 4. Clone & Decrypt Anywhere
+### Configure a Vault Remote
+Point any Git remote URL at the `vault::` protocol handler:
 ```bash
-git-remote-vault restore <YOUR_RECOVERY_CODE>
-git clone vault::git@github.com:YOUR_USERNAME/YOUR_REPO.git
+git remote add vault vault::git@github.com:username/encrypted-repo.git
+git push vault main
 ```
 
----
+### Run the Cryptographic & Airlock Audit Suite
+```bash
+cargo test
+```
 
-## Threat Model
-
-| Threat | Protected? | How It Works |
-| :--- | :---: | :--- |
-| **Cloud provider breach / rogue admin** | Yes | Host stores only `XChaCha20-Poly1305` ciphertext; file trees, code, and commit messages never leave your machine in plaintext. |
-| **Accidental secret / API key commit** | Yes | Pre-compression airlock scans raw Git objects and aborts `git push` if private keys or tokens are detected. |
-| **Server-side tampering / MITM** | Yes | Poly1305 authentication tags and `Ed25519` signatures reject any modified or injected packfile on fetch. |
-| **Branch name metadata leakage** | Yes | Remote filenames use keyed `BLAKE3` hashes; branch names and commit OIDs are encrypted inside `.head`. |
-| **Compromised local machine** | No | Cannot protect files or `~/.config/git-remote-vault/identity.key` if an attacker already controls your unlocked endpoint. |
-
----
-
-## License
-
-MIT License — see [LICENSE](LICENSE).
+The test suite verifies:
+* Airlock rejection of leaked secret prefixes and credentials.
+* Full typestate roundtrip encryption, signature verification, and decryption.
+* Rejection of tampered ciphertext, modified signature AAD, and wrong decryption keys.
