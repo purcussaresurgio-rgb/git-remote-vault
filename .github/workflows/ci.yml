@@ -1,0 +1,25 @@
+name: Security & Build CI
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  audit-and-test:
+    name: Clippy & Security Audit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Enforce zero Clippy warnings
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run cryptographic & airlock test suite
+        run: cargo test --verbose

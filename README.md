@@ -1,5 +1,7 @@
 # git-remote-vault
 
+[![Security & Build CI](https://github.com)](https://github.com)
+
 **Zero-knowledge, client-side encrypted Git remote helper written in Rust.**
 
 `git-remote-vault` turns any standard Git hosting provider (GitHub, GitLab, Gitea, or a bare SSH server) into a blind, zero-trust storage backend. Every object is scanned for leaked secrets, signed with a persistent `did:key:ed25519` identity, and sealed with `XChaCha20-Poly1305` authenticated encryption before leaving your machine.

@@ -246,3 +246,138 @@ fn main() -> ExitCode {
         }
     }
 }
+
+
+#[cfg(test)]
+mod security_audit {
+    use super::*;
+    use crate::airlock::typestate::VaultKey;
+    use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn test_signing_key() -> SigningKey {
+        SigningKey::from_bytes(&[0x11u8; 32])
+    }
+
+    fn test_vault_key() -> VaultKey {
+        VaultKey([0x22u8; 32])
+    }
+
+    #[test]
+    fn airlock_blocks_leaked_secrets() {
+        let scanner = SecretScanner::new();
+        let leaked_aws = format!("let key = \"{}{}IOSFODNN7EXAMPLE\";", "AK", "IA");
+        let raw = Packfile::ingest(b"dummy pack".to_vec());
+
+        assert!(
+            raw.scan(&scanner, leaked_aws.as_bytes()).is_err(),
+            "airlock must reject AWS access keys"
+        );
+
+        let leaked_ghp = format!("token = \"{}{}1234567890abcdef\";", "gh", "p_");
+        let raw_gh = Packfile::ingest(b"dummy pack".to_vec());
+        assert!(
+            raw_gh.scan(&scanner, leaked_ghp.as_bytes()).is_err(),
+            "airlock must reject GitHub tokens"
+        );
+    }
+
+    #[test]
+    fn full_typestate_roundtrip_succeeds() -> TestResult {
+        let scanner = SecretScanner::new();
+        let signing_key = test_signing_key();
+        let vault_key = test_vault_key();
+
+        let original_pack = b"PACK\x00\x00\x00\x02clean rust source payload".to_vec();
+        let clean_objects = b"fn main() { println!(\"hello sovereign vault\"); }";
+
+        let scanned = Packfile::ingest(original_pack.clone()).scan(&scanner, clean_objects)?;
+
+        let sig_bytes = signing_key.sign(&original_pack).to_bytes().to_vec();
+        let sig_clone = sig_bytes.clone();
+
+        let signed = scanned.sign(|_| Ok(sig_clone))?;
+        let ciphertext = signed.seal(&vault_key)?.into_ciphertext();
+
+        assert_ne!(ciphertext, original_pack, "ciphertext must not match plaintext");
+
+        let unsealed = Packfile::from_ciphertext(ciphertext).unseal(&vault_key, &sig_bytes)?;
+
+        let parsed_sig = Signature::from_slice(&sig_bytes)?;
+        signing_key.verifying_key().verify(&unsealed, &parsed_sig)?;
+
+        assert_eq!(unsealed, original_pack);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_tampered_ciphertext() -> TestResult {
+        let scanner = SecretScanner::new();
+        let signing_key = test_signing_key();
+        let vault_key = test_vault_key();
+
+        let payload = b"sensitive repository snapshot".to_vec();
+        let sig_bytes = signing_key.sign(&payload).to_bytes().to_vec();
+        let sig_clone = sig_bytes.clone();
+
+        let mut ciphertext = Packfile::ingest(payload)
+            .scan(&scanner, b"clean object")?
+            .sign(|_| Ok(sig_clone))?
+            .seal(&vault_key)?
+            .into_ciphertext();
+
+        if let Some(last_byte) = ciphertext.last_mut() {
+            *last_byte ^= 0x01;
+        }
+
+        let res = Packfile::from_ciphertext(ciphertext).unseal(&vault_key, &sig_bytes);
+        assert!(res.is_err(), "tampered ciphertext must fail Poly1305 tag check");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_tampered_signature_aad() -> TestResult {
+        let scanner = SecretScanner::new();
+        let signing_key = test_signing_key();
+        let vault_key = test_vault_key();
+
+        let payload = b"authenticated packfile".to_vec();
+        let mut sig_bytes = signing_key.sign(&payload).to_bytes().to_vec();
+        let sig_clone = sig_bytes.clone();
+
+        let ciphertext = Packfile::ingest(payload)
+            .scan(&scanner, b"clean object")?
+            .sign(|_| Ok(sig_clone))?
+            .seal(&vault_key)?
+            .into_ciphertext();
+
+        sig_bytes[0] ^= 0xFF;
+
+        let res = Packfile::from_ciphertext(ciphertext).unseal(&vault_key, &sig_bytes);
+        assert!(res.is_err(), "modified signature AAD must fail decryption");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_wrong_decryption_key() -> TestResult {
+        let scanner = SecretScanner::new();
+        let signing_key = test_signing_key();
+        let vault_key = test_vault_key();
+        let wrong_key = VaultKey([0x99u8; 32]);
+
+        let payload = b"zero knowledge payload".to_vec();
+        let sig_bytes = signing_key.sign(&payload).to_bytes().to_vec();
+        let sig_clone = sig_bytes.clone();
+
+        let ciphertext = Packfile::ingest(payload)
+            .scan(&scanner, b"clean object")?
+            .sign(|_| Ok(sig_clone))?
+            .seal(&vault_key)?
+            .into_ciphertext();
+
+        let res = Packfile::from_ciphertext(ciphertext).unseal(&wrong_key, &sig_bytes);
+        assert!(res.is_err(), "wrong master key must fail decryption");
+        Ok(())
+    }
+}
