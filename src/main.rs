@@ -76,6 +76,7 @@ fn print_help() {
     println!("  git-remote-vault pubkey            Display your shareable X25519 collaborator public key");
     println!("  git-remote-vault share <URL> <KEY> Authorize a collaborator X25519 key on a vault");
     println!("  git-remote-vault revoke <URL> <KEY> Revoke a collaborator and rotate the repository DEK");
+    println!("  git-remote-vault policy-init       Generate a starter .vaultpolicy airlock rule file");
     println!("  git-remote-vault backup            Export BLAKE3-checksummed offline recovery code");
     println!("  git-remote-vault restore <CODE>    Restore identity from an offline recovery code");
     println!("  git-remote-vault doctor            Verify keystore, permissions, and PATH setup");
@@ -90,7 +91,14 @@ fn run_remote_helper(remote_url: &str) -> Result<(), VaultError> {
     let transport = BlindGitTransport::new(remote_url, &identity)?;
     let stdin = io::stdin();
     let mut stdout = io::stdout();
-    let scanner = SecretScanner::new();
+    let repo_root = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let scanner = SecretScanner::load_from_dir(&repo_root)?;
 
     for line_result in stdin.lock().lines() {
         let line = line_result?;
@@ -251,6 +259,23 @@ fn run() -> Result<(), VaultError> {
             let mut transport = BlindGitTransport::new(clean_url, &identity)?;
             let total = transport.revoke_recipient(&identity, target_key)?;
             println!("Revoked collaborator and rotated DEK on {clean_url} ({total} active recipient(s)).");
+            return Ok(());
+        }
+        Some("policy-init") => {
+            let policy_path = PathBuf::from(".vaultpolicy");
+            if policy_path.exists() {
+                return Err(VaultError::Protocol(".vaultpolicy already exists in this directory".into()));
+            }
+            let template = concat!(
+                "# git-remote-vault airlock policy\n",
+                "# Add custom secret prefixes to reject on push:\n",
+                "# block: corp_live_\n",
+                "# block: postgres://\n\n",
+                "# Allowlist known-safe dummy test fixtures or documentation examples:\n",
+                "# allow: AK", "IAIOSFODNN7EXAMPLE\n"
+            );
+            fs::write(&policy_path, template)?;
+            println!("Created .vaultpolicy airlock configuration.");
             return Ok(());
         }
         Some("doctor") => {

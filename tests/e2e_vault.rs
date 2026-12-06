@@ -458,3 +458,71 @@ fn e2e_multi_collaborator_share_pull_push_and_revoke() -> TestResult {
 
     Ok(())
 }
+
+#[test]
+fn e2e_custom_vaultpolicy_block_and_allow_rules() -> TestResult {
+    let sandbox = TempDir::new("e2e_policy")?;
+    let home = sandbox.path().join("home");
+    let remote_bare = sandbox.path().join("remote.git");
+    let source_repo = sandbox.path().join("source");
+
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&remote_bare)?;
+    fs::create_dir_all(&source_repo)?;
+
+    init_vault_identity(&home)?;
+
+    assert!(run_git(&remote_bare, &home, &["init", "--bare", "-b", "main"])?.status.success());
+    assert!(run_git(&source_repo, &home, &["init", "-b", "main"])?.status.success());
+
+    let vault_url = format!("vault::{}", remote_bare.display());
+    assert!(
+        run_git(&source_repo, &home, &["remote", "add", "vault", &vault_url])?
+            .status
+            .success()
+    );
+
+    // Configure .vaultpolicy with a custom block prefix and an allowlisted dummy fixture
+    let policy_content = format!(
+        "block: corp_live_\nallow: {}{}IOSFODNN7EXAMPLE\n",
+        "AK", "IA"
+    );
+    fs::write(source_repo.join(".vaultpolicy"), policy_content)?;
+
+    // Commit containing the allowlisted dummy AWS key must succeed
+    let allowed_fixture = format!("const DOC_EXAMPLE: &str = \"{}{}IOSFODNN7EXAMPLE\";\n", "AK", "IA");
+    fs::write(source_repo.join("docs.rs"), allowed_fixture)?;
+    assert!(run_git(&source_repo, &home, &["add", ".vaultpolicy", "docs.rs"])?.status.success());
+    assert!(
+        run_git(&source_repo, &home, &["commit", "-m", "Add policy and allowlisted doc fixture"])?
+            .status
+            .success()
+    );
+    let push_ok = run_git(&source_repo, &home, &["push", "-u", "vault", "main"])?;
+    assert!(
+        push_ok.status.success(),
+        "push with allowlisted fixture must succeed: {}",
+        String::from_utf8_lossy(&push_ok.stderr)
+    );
+
+    // Commit containing a custom blocked prefix (`corp_live_`) must be rejected
+    fs::write(source_repo.join("prod.env"), "INTERNAL_KEY=corp_live_9988776655\n")?;
+    assert!(run_git(&source_repo, &home, &["add", "prod.env"])?.status.success());
+    assert!(
+        run_git(&source_repo, &home, &["commit", "-m", "Leak internal corp_live key"])?
+            .status
+            .success()
+    );
+    let push_blocked = run_git(&source_repo, &home, &["push", "vault", "main"])?;
+    assert!(
+        !push_blocked.status.success(),
+        "push containing custom blocked pattern must fail"
+    );
+    let stderr = String::from_utf8_lossy(&push_blocked.stderr);
+    assert!(
+        stderr.contains("corp_live_"),
+        "expected custom policy block message in stderr, got: {stderr}"
+    );
+
+    Ok(())
+}
