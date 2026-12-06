@@ -210,3 +210,97 @@ fn e2e_airlock_blocks_secret_leak_on_git_push() -> TestResult {
 
     Ok(())
 }
+
+#[test]
+fn e2e_rejects_tampered_remote_ciphertext() -> TestResult {
+    let sandbox = TempDir::new("e2e_tamper")?;
+    let home_author = sandbox.path().join("home_author");
+    let home_victim = sandbox.path().join("home_victim");
+    let remote_bare = sandbox.path().join("remote.git");
+    let source_repo = sandbox.path().join("source");
+    let attacker_clone = sandbox.path().join("attacker");
+    let victim_clone = sandbox.path().join("victim");
+
+    fs::create_dir_all(&home_author)?;
+    fs::create_dir_all(&home_victim)?;
+    fs::create_dir_all(&remote_bare)?;
+    fs::create_dir_all(&source_repo)?;
+
+    init_vault_identity(&home_author)?;
+
+    // Copy the legitimate key to the victim machine (so decryption failure is strictly due to tampering)
+    let author_key = home_author.join(".config/git-remote-vault/identity.key");
+    let victim_cfg = home_victim.join(".config/git-remote-vault");
+    fs::create_dir_all(&victim_cfg)?;
+    fs::copy(&author_key, victim_cfg.join("identity.key"))?;
+
+    assert!(run_git(&remote_bare, &home_author, &["init", "--bare", "-b", "main"])?.status.success());
+    assert!(run_git(&source_repo, &home_author, &["init", "-b", "main"])?.status.success());
+
+    fs::write(source_repo.join("app.rs"), "fn main() { println!(\"legit\"); }\n")?;
+    assert!(run_git(&source_repo, &home_author, &["add", "app.rs"])?.status.success());
+    assert!(
+        run_git(&source_repo, &home_author, &["commit", "-m", "Tamper baseline"])?
+            .status
+            .success()
+    );
+
+    let vault_url = format!("vault::{}", remote_bare.display());
+    assert!(
+        run_git(&source_repo, &home_author, &["remote", "add", "vault", &vault_url])?
+            .status
+            .success()
+    );
+    assert!(
+        run_git(&source_repo, &home_author, &["push", "-u", "vault", "main"])?
+            .status
+            .success()
+    );
+
+    // Simulate a malicious remote host modifying the encrypted vault blob in the outer repo
+    assert!(
+        run_git(
+            sandbox.path(),
+            &home_author,
+            &["clone", remote_bare.to_str().unwrap_or("remote.git"), "attacker"],
+        )?
+        .status
+        .success()
+    );
+
+    let mut tampered_any = false;
+    for entry in fs::read_dir(&attacker_clone)? {
+        let path = entry?.path();
+        if path.is_file() && path.extension().and_then(|e| e.to_str()) != Some("head") {
+            let mut blob = fs::read(&path)?;
+            if blob.len() > 32 {
+                let mid = blob.len() / 2;
+                blob[mid] ^= 0xFF;
+                fs::write(&path, &blob)?;
+                tampered_any = true;
+            }
+        }
+    }
+    assert!(tampered_any, "expected encrypted vault blob in remote repository");
+
+    assert!(run_git(&attacker_clone, &home_author, &["add", "."])?.status.success());
+    assert!(
+        run_git(&attacker_clone, &home_author, &["commit", "-m", "Malicious ciphertext tamper"])?
+            .status
+            .success()
+    );
+    assert!(run_git(&attacker_clone, &home_author, &["push", "origin", "main"])?.status.success());
+
+    // Victim machine with a clean cache attempts to clone from the tampered remote
+    let clone_out = run_git(
+        sandbox.path(),
+        &home_victim,
+        &["clone", &vault_url, victim_clone.to_str().unwrap_or("victim")],
+    )?;
+    assert!(
+        !clone_out.status.success(),
+        "git clone must reject tampered remote ciphertext"
+    );
+
+    Ok(())
+}
