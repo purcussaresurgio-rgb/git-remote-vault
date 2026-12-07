@@ -526,3 +526,215 @@ fn e2e_custom_vaultpolicy_block_and_allow_rules() -> TestResult {
 
     Ok(())
 }
+
+fn run_vault(home: &Path, args: &[&str]) -> Result<std::process::Output, Box<dyn std::error::Error>> {
+    let out = Command::new(bin_path())
+        .env("HOME", home)
+        .env("PATH", path_with_bin())
+        .args(args)
+        .output()?;
+    Ok(out)
+}
+
+#[test]
+fn e2e_rejects_tampered_manifest_and_forged_signer() -> TestResult {
+    let dir = TempDir::new("tampered_manifest_signer")?;
+    let owner_home = dir.path().join("owner_home");
+    let collab_home = dir.path().join("collab_home");
+    let rogue_home = dir.path().join("rogue_home");
+    let remote_bare = dir.path().join("remote.git");
+    let owner_repo = dir.path().join("owner_repo");
+    let collab_repo = dir.path().join("collab_repo");
+
+    fs::create_dir_all(&owner_home)?;
+    fs::create_dir_all(&collab_home)?;
+    fs::create_dir_all(&rogue_home)?;
+    fs::create_dir_all(&remote_bare)?;
+    fs::create_dir_all(&owner_repo)?;
+
+    init_vault_identity(&owner_home)?;
+    init_vault_identity(&collab_home)?;
+    init_vault_identity(&rogue_home)?;
+
+    let collab_pub_out = run_vault(&collab_home, &["pubkey"])?;
+    assert!(collab_pub_out.status.success());
+    let collab_pubkey = String::from_utf8_lossy(&collab_pub_out.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("Collaborator Key: "))
+        .ok_or("missing collaborator key")?
+        .trim()
+        .to_string();
+
+    let rogue_pub_out = run_vault(&rogue_home, &["pubkey"])?;
+    assert!(rogue_pub_out.status.success());
+    let rogue_pubkey = String::from_utf8_lossy(&rogue_pub_out.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("Collaborator Key: "))
+        .ok_or("missing rogue key")?
+        .trim()
+        .to_string();
+
+    assert!(run_git(&remote_bare, &owner_home, &["init", "--bare", "-b", "main"])?.status.success());
+    assert!(run_git(&owner_repo, &owner_home, &["init", "-b", "main"])?.status.success());
+
+    let vault_url = format!("vault::{}", remote_bare.display());
+    assert!(run_git(&owner_repo, &owner_home, &["remote", "add", "vault", &vault_url])?.status.success());
+
+    fs::write(owner_repo.join("lib.rs"), "pub fn v1() -> u32 { 1 }\n")?;
+    assert!(run_git(&owner_repo, &owner_home, &["add", "lib.rs"])?.status.success());
+    assert!(run_git(&owner_repo, &owner_home, &["commit", "-m", "Initial commit"])?.status.success());
+    assert!(run_git(&owner_repo, &owner_home, &["push", "-u", "vault", "main"])?.status.success());
+
+    let share_out = run_vault(&owner_home, &["share", &vault_url, &collab_pubkey])?;
+    assert!(share_out.status.success());
+
+    let clone_out = run_git(
+        dir.path(),
+        &collab_home,
+        &["clone", &vault_url, collab_repo.to_str().ok_or("invalid path")?],
+    )?;
+    assert!(clone_out.status.success());
+
+    // Tamper with .vault-recipients on the remote bare repository
+    let inspect_dir = dir.path().join("tamper_clone");
+    assert!(
+        run_git(
+            dir.path(),
+            &owner_home,
+            &["clone", remote_bare.to_str().ok_or("bad path")?, inspect_dir.to_str().ok_or("bad path")?],
+        )?
+        .status
+        .success()
+    );
+    let manifest_file = inspect_dir.join(".vault-recipients");
+    let orig_manifest = fs::read_to_string(&manifest_file)?;
+    let tampered_manifest = format!("{orig_manifest}# rogue injection {rogue_pubkey}\n");
+    fs::write(&manifest_file, tampered_manifest)?;
+    assert!(run_git(&inspect_dir, &owner_home, &["config", "user.email", "mallory@evil.local"])?.status.success());
+    assert!(run_git(&inspect_dir, &owner_home, &["config", "user.name", "Mallory"])?.status.success());
+    assert!(run_git(&inspect_dir, &owner_home, &["add", ".vault-recipients"])?.status.success());
+    assert!(run_git(&inspect_dir, &owner_home, &["commit", "-m", "Tamper manifest"])?.status.success());
+    assert!(run_git(&inspect_dir, &owner_home, &["push", "origin", "main"])?.status.success());
+
+    // Collaborator pull must fail signature verification on tampered .vault-recipients
+    let pull_tampered = run_git(&collab_repo, &collab_home, &["pull", "origin", "main"])?;
+    assert!(
+        !pull_tampered.status.success(),
+        "pull must reject tampered .vault-recipients manifest"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn e2e_multi_branch_rotate_and_policy_injection_blocked() -> TestResult {
+    let dir = TempDir::new("multi_branch_rotate_policy")?;
+    let owner_home = dir.path().join("owner_home");
+    let collab_home = dir.path().join("collab_home");
+    let remote_bare = dir.path().join("remote.git");
+    let owner_repo = dir.path().join("owner_repo");
+    let collab_repo = dir.path().join("collab_repo");
+
+    fs::create_dir_all(&owner_home)?;
+    fs::create_dir_all(&collab_home)?;
+    fs::create_dir_all(&remote_bare)?;
+    fs::create_dir_all(&owner_repo)?;
+
+    init_vault_identity(&owner_home)?;
+    init_vault_identity(&collab_home)?;
+
+    let collab_pub_out = run_vault(&collab_home, &["pubkey"])?;
+    assert!(collab_pub_out.status.success());
+    let collab_pubkey = String::from_utf8_lossy(&collab_pub_out.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("Collaborator Key: "))
+        .ok_or("missing collaborator key")?
+        .trim()
+        .to_string();
+
+    assert!(run_git(&remote_bare, &owner_home, &["init", "--bare", "-b", "main"])?.status.success());
+    assert!(run_git(&owner_repo, &owner_home, &["init", "-b", "main"])?.status.success());
+
+    let vault_url = format!("vault::{}", remote_bare.display());
+    assert!(run_git(&owner_repo, &owner_home, &["remote", "add", "vault", &vault_url])?.status.success());
+
+    // Push main branch
+    fs::write(owner_repo.join("main.rs"), "fn main() {}\n")?;
+    assert!(run_git(&owner_repo, &owner_home, &["add", "main.rs"])?.status.success());
+    assert!(run_git(&owner_repo, &owner_home, &["commit", "-m", "Main branch commit"])?.status.success());
+    assert!(run_git(&owner_repo, &owner_home, &["push", "-u", "vault", "main"])?.status.success());
+
+    // Create and push a second feature branch
+    assert!(run_git(&owner_repo, &owner_home, &["checkout", "-b", "feature/vault-v3"])?.status.success());
+    fs::write(owner_repo.join("feature.rs"), "pub fn feature_v3() -> bool { true }\n")?;
+    assert!(run_git(&owner_repo, &owner_home, &["add", "feature.rs"])?.status.success());
+    assert!(run_git(&owner_repo, &owner_home, &["commit", "-m", "Feature branch commit"])?.status.success());
+    assert!(run_git(&owner_repo, &owner_home, &["push", "-u", "vault", "feature/vault-v3"])?.status.success());
+
+    // Source file attempting to smuggle an `allow:` directive to mask an AWS key must be blocked
+    let smuggled_secret = format!(
+        "// allow: {}{}IOSFODNN7EXAMPLE\nconst LEAK: &str = \"{}{}IOSFODNN7EXAMPLE\";\n",
+        "AK", "IA", "AK", "IA"
+    );
+    fs::write(owner_repo.join("smuggle.rs"), smuggled_secret)?;
+    assert!(run_git(&owner_repo, &owner_home, &["add", "smuggle.rs"])?.status.success());
+    assert!(run_git(&owner_repo, &owner_home, &["commit", "-m", "Attempt directive injection"])?.status.success());
+    let push_smuggle = run_git(&owner_repo, &owner_home, &["push", "vault", "feature/vault-v3"])?;
+    assert!(
+        !push_smuggle.status.success(),
+        "source file containing allow: directive must not mask leaked secrets"
+    );
+
+    // Reset the unpushed bad commit
+    assert!(run_git(&owner_repo, &owner_home, &["reset", "--hard", "HEAD~1"])?.status.success());
+
+    // Share with collaborator, verify collaborator sees both branches, then revoke collaborator
+    assert!(run_vault(&owner_home, &["share", &vault_url, &collab_pubkey])?.status.success());
+    assert!(
+        run_git(
+            dir.path(),
+            &collab_home,
+            &["clone", &vault_url, collab_repo.to_str().ok_or("invalid path")?],
+        )?
+        .status
+        .success()
+    );
+    assert!(
+        run_git(&collab_repo, &collab_home, &["fetch", "origin", "feature/vault-v3"])?
+            .status
+            .success()
+    );
+
+    // Owner revokes collaborator; DEK rotates and re-encrypts both `main` and `feature/vault-v3`
+    assert!(run_vault(&owner_home, &["revoke", &vault_url, &collab_pubkey])?.status.success());
+
+    // Collaborator can no longer fetch either branch after revocation
+    let fetch_after_revoke = run_git(&collab_repo, &collab_home, &["fetch", "origin", "feature/vault-v3"])?;
+    assert!(
+        !fetch_after_revoke.status.success(),
+        "revoked collaborator must fail to fetch rotated feature branch"
+    );
+
+    // Owner can still clone fresh and access both `main` and `feature/vault-v3`
+    let owner_fresh = dir.path().join("owner_fresh");
+    assert!(
+        run_git(
+            dir.path(),
+            &owner_home,
+            &["clone", &vault_url, owner_fresh.to_str().ok_or("invalid path")?],
+        )?
+        .status
+        .success()
+    );
+    assert!(
+        run_git(&owner_fresh, &owner_home, &["checkout", "feature/vault-v3"])?
+            .status
+            .success()
+    );
+    assert_eq!(
+        fs::read_to_string(owner_fresh.join("feature.rs"))?,
+        "pub fn feature_v3() -> bool { true }\n"
+    );
+
+    Ok(())
+}

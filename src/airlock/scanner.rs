@@ -80,23 +80,23 @@ impl SecretScanner {
         Self::from_policy_str(&content)
     }
 
-    fn redact_allowlisted(&self, payload: &[u8]) -> Vec<u8> {
+    fn redact_allowlisted(&self, payload: &[u8], scrub_directives: bool) -> Vec<u8> {
         let mut buf = payload.to_vec();
 
-        // Scrub `.vaultpolicy` directive declarations (`block: <pat>` / `allow: <pat>`)
-        // so committing a `.vaultpolicy` file does not self-trigger its own rules.
-        for directive in [b"block:".as_slice(), b"allow:".as_slice()] {
-            let mut i = 0;
-            while i + directive.len() <= buf.len() {
-                if &buf[i..i + directive.len()] == directive {
-                    let end = buf[i..]
-                        .iter()
-                        .position(|&b| b == b'\n' || b == b'\0')
-                        .map_or(buf.len(), |pos| i + pos);
-                    buf.splice(i..end, std::iter::repeat_n(b' ', end - i));
-                    i = end;
-                } else {
-                    i += 1;
+        if scrub_directives {
+            for directive in [b"block:".as_slice(), b"allow:".as_slice()] {
+                let mut i = 0;
+                while i + directive.len() <= buf.len() {
+                    if &buf[i..i + directive.len()] == directive {
+                        let end = buf[i..]
+                            .iter()
+                            .position(|&b| b == b'\n' || b == b'\0')
+                            .map_or(buf.len(), |pos| i + pos);
+                        buf.splice(i..end, std::iter::repeat_n(b' ', end - i));
+                        i = end;
+                    } else {
+                        i += 1;
+                    }
                 }
             }
         }
@@ -121,9 +121,7 @@ impl SecretScanner {
         buf
     }
 
-    pub fn inspect(&self, payload: &[u8]) -> Result<(), VaultError> {
-        let scrubbed = self.redact_allowlisted(payload);
-
+    fn check_markers(&self, scrubbed: &[u8]) -> Result<(), VaultError> {
         for marker in &self.builtin_markers {
             if scrubbed
                 .windows(marker.len())
@@ -149,5 +147,15 @@ impl SecretScanner {
         }
 
         Ok(())
+    }
+
+    pub fn inspect(&self, payload: &[u8]) -> Result<(), VaultError> {
+        let scrubbed = self.redact_allowlisted(payload, false);
+        self.check_markers(&scrubbed)
+    }
+
+    pub fn inspect_policy_blob(&self, payload: &[u8]) -> Result<(), VaultError> {
+        let scrubbed = self.redact_allowlisted(payload, true);
+        self.check_markers(&scrubbed)
     }
 }
