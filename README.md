@@ -1,99 +1,54 @@
 # git-remote-vault
 
-**Zero-trust cryptographic remote helper and secret-scanning airlock for Git.**
+**Zero-knowledge, typestate-enforced Git remote helper written in pure Rust.**
 
-`git-remote-vault` intercepts standard `git push`, `git pull`, and `git clone` operations, scans outbound payloads for accidental secrets or PII, signs commits with Ed25519, and encrypts packfiles using XChaCha20-Poly1305 AEAD before they ever touch a remote server. Any standard Git host (GitHub, GitLab, Gitea, or a bare SSH server) becomes a zero-knowledge storage vault—the hosting provider only ever sees authenticated ciphertext.
+`git-remote-vault` plugs into Git's native remote helper protocol (`vault::`) to scan, sign, and encrypt entire repositories client-side before anything leaves your machine. Remote servers (GitHub, GitLab, Gitea, or bare SSH servers) store only opaque `XChaCha20-Poly1305` ciphertext blobs, `Ed25519` signatures, and keyed `BLAKE3` branch slugs.
 
----
+## Why It Exists (and When Not to Use It)
 
-## Installation
+Standard Git hosts encrypt data in transit and at rest on disk, meaning the server operator retains plaintext access to your source code, commit messages, and branch names.
 
-### Option 1: Install via Cargo (Recommended for Rust Users)
+* **When to use it**: Stealth R&D, proprietary algorithms, security research, regulated/non-BAA environments, or personal sovereign backups ("life-as-code") stored on untrusted hosts.
+* **When NOT to use it**: Standard collaborative projects that rely on server-side pull request diffs, web code browsing, server-side search, or cloud CI/CD triggers—all of which require the host to read plaintext code.
+
+## Security Architecture
+
+* **Compile-Time Typestate Airlock**: Enforces `Packfile<Raw>` -> `Packfile<Scanned>` -> `Packfile<Signed>` -> `Packfile<Encrypted>`. The compiler rejects any code path that attempts to seal or upload an unscanned or unsigned packfile.
+* **Pre-Encryption Secret Airlock**: Decompresses Git blobs prior to encryption to block leaked credentials (`AKIA...`, private keys, tokens) and supports repo-level `.vaultpolicy` rules (`block:` / `allow:`) isolated from source code.
+* **Zero-Knowledge Metadata**: Encrypts both packfiles and ref pointers (`<slug>.vault`, `<slug>.head`) with `XChaCha20-Poly1305` and replaces branch/tag names with keyed `BLAKE3` MAC slugs.
+* **Multi-Collaborator Envelopes & Revocation**: Wraps the repository Data Encryption Key (DEK) per collaborator using `X25519` ECDH (`vault:v3:<ed25519>:<x25519>`), signs `.vault-recipients` with the owner's `Ed25519` key (with Trust-On-First-Use owner key pinning), and rotates the DEK across all active refs on `revoke`.
+* **Hardware / `ssh-agent` Signing**: Zero-dependency OpenSSH agent protocol client over `SSH_AUTH_SOCK` supporting `ssh-ed25519` and FIDO2 `sk-ssh-ed25519@openssh.com` hardware keys.
+* **Strict Memory & Panic Safety**: `#![forbid(unsafe_code)]`, `unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`, and automatic `zeroize` on secret key material.
+
+## Quickstart
+
 ```bash
-cargo install --git https://github.com
-```
+# 1. Install from source
+cargo install --path .
 
-### Option 2: Download Prebuilt Binary (Linux & macOS)
-Download the latest binary and `.sha256` checksum for your platform from the [GitHub Releases](https://github.com) page:
-```bash
-chmod +x git-remote-vault-*
-mkdir -p ~/.local/bin
-mv git-remote-vault-* ~/.local/bin/git-remote-vault
-```
-
----
-
-## Quick Start
-
-### 1. Initialize & Verify Your Vault Identity
-```bash
+# 2. Initialize a software identity (or bind to an active ssh-agent / FIDO2 key)
 git-remote-vault init
+# git-remote-vault init --ssh-agent
+
+# 3. Verify setup
 git-remote-vault doctor
-git-remote-vault backup   # Save your BLAKE3-checksummed recovery code offline
-```
 
-### 2. Configure a Zero-Knowledge Vault Remote
-Point any Git remote URL at the `vault::` protocol handler:
-```bash
-git remote add vault vault::git@github.com:username/encrypted-repo.git
+# 4. Push & clone transparently through any Git remote
+git remote add vault vault::git@github.com:<user>/<repo>.git
 git push -u vault main
+git clone vault::git@github.com:<user>/<repo>.git
 ```
 
-### 3. Multi-Collaborator Team Sharing (`v0.2.0`)
-Collaborators share repositories via X25519 envelope encryption without sharing master recovery keys:
-```bash
-# Teammate prints their shareable X25519 public key:
-git-remote-vault pubkey
+## CLI Reference
 
-# Repository owner authorizes the teammate's public key:
-git-remote-vault share vault::git@github.com:org/team-vault.git vault:x25519:<PUBKEY>
-
-# Teammate clones and collaborates normally:
-git clone vault::git@github.com:org/team-vault.git
-
-# Revoke a collaborator and automatically rotate the repository Data Encryption Key (DEK):
-git-remote-vault revoke vault::git@github.com:org/team-vault.git vault:x25519:<PUBKEY>
-```
-
-### 4. Custom Airlock Policy Rules (`.vaultpolicy`)
-Generate a starter policy file in any repository to add custom secret prefixes (`block:`) or allowlist known-safe test fixtures (`allow:`):
-```bash
-git-remote-vault policy-init
-```
-Example `.vaultpolicy`:
-```text
-# Reject internal company secret prefixes before encryption:
-block: corp_live_
-block: postgres://
-
-# Allowlist known-safe dummy documentation fixtures:
-allow: AKIAIOSFODNN7EXAMPLE
-```
-
-### 5. Disaster Recovery on a New Machine
-```bash
-git-remote-vault restore <RECOVERY_CODE>
-git clone vault::git@github.com:username/encrypted-repo.git
-```
-
----
-
-## Core Security Architecture
-
-### 1. Compile-Time Typestate Pipeline
-The outbound pipeline is enforced at compile time using Rust's type system (`Raw -> Scanned -> Signed -> Encrypted`):
-* **Airlock Inspection (`Raw` → `Scanned`):** Every staged payload is scanned against built-in and `.vaultpolicy` patterns before cryptographic sealing is permitted.
-* **Authenticity (`Scanned` → `Signed`):** Verified payloads are signed with an Ed25519 signing key, binding author identity to the packfile digest.
-* **Confidentiality (`Signed` → `Encrypted`):** Signed payloads are encrypted with **XChaCha20-Poly1305 AEAD**, embedding the signature as Associated Authenticated Data (AAD) so ciphertext and metadata cannot be tampered with independently.
-* **Multi-Collaborator Envelope Encryption:** Shared vaults wrap a per-repository 32-byte DEK via ephemeral X25519 Diffie-Hellman key exchange for each authorized recipient in `.vault-recipients`, while preserving seamless fallback for single-user vaults.
-
-### 2. Memory Safety & Zero-Panic Guarantees
-* **`#![forbid(unsafe_code)]`:** Eliminates memory corruption vulnerabilities across the entire crate.
-* **Strict Panic Prohibition:** Built with `--deny=clippy::unwrap_used`, `--deny=clippy::expect_used`, and `--deny=clippy::panic` to ensure clean error handling on malformed or hostile remote payloads.
-* **Automatic Key Zeroization:** Cryptographic key material implements `Zeroize` so secrets are scrubbed from RAM immediately after drop.
-
-### 3. Verification Suite
-```bash
-cargo test
-```
-Runs 10 automated unit and end-to-end integration tests covering secret-leak rejection, typestate roundtrips, zero-knowledge remote storage, multi-collaborator sharing/revocation with DEK rotation, custom `.vaultpolicy` rules, disaster recovery (`backup`/`restore`), and hostile remote tamper detection.
+| Command | Description |
+| :--- | :--- |
+| `git-remote-vault init [--ssh-agent]` | Create a new software or `ssh-agent` hardware-backed identity (`0600`). |
+| `git-remote-vault agent-status` | List `ssh-ed25519` and FIDO2 `sk-ssh-ed25519` keys in `SSH_AUTH_SOCK`. |
+| `git-remote-vault pubkey` | Print your shareable `vault:v3:<ed25519>:<x25519>` collaborator key. |
+| `git-remote-vault share <URL> <KEY>` | Authorize a collaborator key on a vault repository. |
+| `git-remote-vault revoke <URL> <KEY>` | Revoke a collaborator, rotate the DEK, and re-encrypt all active refs. |
+| `git-remote-vault policy-init` | Create a starter `.vaultpolicy` airlock configuration file. |
+| `git-remote-vault backup` | Export a `BLAKE3`-checksummed offline recovery key. |
+| `git-remote-vault restore <CODE>` | Restore a software identity from an offline recovery key. |
+| `git-remote-vault doctor` | Audit keystore permissions, `ssh-agent` status, `PATH`, and `git`. |
